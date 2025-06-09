@@ -14,7 +14,8 @@ import logging
 import folder_paths
 import comfy
 from insightface.app import FaceAnalysis
-from .face_restoration_helper import FaceRestoreHelper, get_face_by_index, draw_on
+from facexlib.utils.face_restoration_helper import FaceRestoreHelper
+from .online_train2 import online_train
 
 from comfy import model_management
 from .eva_clip.constants import OPENAI_DATASET_MEAN, OPENAI_DATASET_STD
@@ -224,10 +225,14 @@ class ApplyPulidFlux:
                 "weight": ("FLOAT", {"default": 1.0, "min": -1.0, "max": 5.0, "step": 0.05 }),
                 "start_at": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.001 }),
                 "end_at": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.001 }),
+                "fusion": (["mean","concat","max","norm_id","max_token","auto_weight","train_weight"],),
+                "fusion_weight_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1 }),
+                "fusion_weight_min": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1 }),
+                "train_step": ("INT", {"default": 1000, "min": 0, "max": 20000, "step": 1 }),
+
             },
             "optional": {
                 "attn_mask": ("MASK", ),
-                "options": ("OPTIONS",),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID"
@@ -238,7 +243,7 @@ class ApplyPulidFlux:
     FUNCTION = "apply_pulid_flux"
     CATEGORY = "pulid"
 
-    def apply_pulid_flux(self, model, pulid_flux, eva_clip, face_analysis, image, weight, start_at, end_at, attn_mask=None, options={}, unique_id=None):
+    def apply_pulid_flux(self, model, pulid_flux, eva_clip, face_analysis, image, weight, start_at, end_at, fusion='mean', fusion_weight_max=1.0, fusion_weight_min=0.0, train_step=1000, attn_mask=None, unique_id=None):
         model = model.clone()
 
         device = comfy.model_management.get_torch_device()
@@ -271,29 +276,26 @@ class ApplyPulidFlux:
             face_size=512,
             crop_ratio=(1, 1),
             det_model='retinaface_resnet50',
-            parsing_model='bisenet',
             save_ext='png',
             device=device,
-            model_rootpath=FACEXLIB_DIR
         )
 
         bg_label = [0, 16, 18, 7, 8, 9, 14, 15]
         cond = []
 
-        input_face_sort = options.get('input_faces_order', "large-small")
-        input_face_index = options.get('input_faces_index', 0)
-        input_face_align_mode = options.get('input_faces_align_mode', 1)
         # Analyse multiple images at multiple sizes and combine largest area embeddings
         for i in range(image.shape[0]):
             # get insightface embeddings
-            bboxes = []
             iface_embeds = None
             for size in [(size, size) for size in range(640, 256, -64)]:
                 face_analysis.det_model.input_size = size
                 face_info = face_analysis.get(image[i])
                 if face_info:
-                    face_info, index, sorted_faces = get_face_by_index(face_info, face_sort_rule=input_face_sort, face_index=input_face_index)
-                    bboxes = [face.bbox for face in sorted_faces]
+                    # Only use the maximum face
+                    # Removed the reverse=True from original code because we need the largest area not the smallest one!
+                    # Sorts the list in ascending order (smallest to largest),
+                    # then selects the last element, which is the largest face
+                    face_info = sorted(face_info, key=lambda x: (x.bbox[2] - x.bbox[0]) * (x.bbox[3] - x.bbox[1]))[-1]
                     iface_embeds = torch.from_numpy(face_info.embedding).unsqueeze(0).to(device, dtype=dtype)
                     break
             else:
@@ -301,26 +303,18 @@ class ApplyPulidFlux:
                 logging.warning(f'Warning: No face detected in image {str(i)}')
                 continue
 
-            if input_face_align_mode == 1:
-                image_size = 512
-                M = face_align.estimate_norm(face_info.kps, image_size=image_size)
-                align_face = cv2.warpAffine(image[i], M, (image_size, image_size), borderMode=cv2.BORDER_CONSTANT,
-                                            borderValue=(135, 133, 132))
-                # align_face = face_align.norm_crop(image[i], landmark=face_info.kps, image_size=image_size)
-                del M
-            else:
-                # get eva_clip embeddings
-                face_helper.clean_all()
-                face_helper.read_image(image[i])
-                face_helper.get_face_landmarks_5(ref_sort_bboxes=bboxes, face_index=input_face_index)
-                face_helper.align_warp_face()
+            # get eva_clip embeddings
+            face_helper.clean_all()
+            face_helper.read_image(image[i])
+            face_helper.get_face_landmarks_5(only_center_face=True)
+            face_helper.align_warp_face()
 
-                if len(face_helper.cropped_faces) == 0:
-                    # No face detected, skip this image
-                    continue
+            if len(face_helper.cropped_faces) == 0:
+                # No face detected, skip this image
+                continue
 
-                # Get aligned face image
-                align_face = face_helper.cropped_faces[0]
+            # Get aligned face image
+            align_face = face_helper.cropped_faces[0]
             # Convert bgr face image to tensor
             align_face = image_to_tensor(align_face).unsqueeze(0).permute(0, 3, 1, 2).to(device)
             parsing_out = face_helper.face_parse(functional.normalize(align_face, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]))[0]
@@ -356,10 +350,49 @@ class ApplyPulidFlux:
             del eva_clip, face_analysis, pulid_flux, face_helper, attn_mask
             return (model,)
 
-        # average embeddings
-        cond = torch.cat(cond).to(device, dtype=dtype)
-        if cond.shape[0] > 1:
-            cond = torch.mean(cond, dim=0, keepdim=True)
+        # fusion embeddings
+        if fusion == "mean":
+            cond = torch.cat(cond).to(device, dtype=dtype) # N,32,2048
+            if cond.shape[0] > 1:
+                cond = torch.mean(cond, dim=0, keepdim=True)
+        elif fusion == "concat":
+            cond = torch.cat(cond, dim=1).to(device, dtype=dtype)
+        elif fusion == "max":
+            cond = torch.cat(cond).to(device, dtype=dtype)
+            if cond.shape[0] > 1:
+                cond = torch.max(cond, dim=0, keepdim=True)[0]
+        elif fusion == "norm_id":
+            cond = torch.cat(cond).to(device, dtype=dtype)
+            if cond.shape[0] > 1:
+                norm=torch.norm(cond,dim=(1,2))
+                norm=norm/torch.sum(norm)
+                cond=torch.einsum("wij,w->ij",cond,norm).unsqueeze(0)
+        elif fusion == "max_token":
+            cond = torch.cat(cond).to(device, dtype=dtype)
+            if cond.shape[0] > 1:
+                norm=torch.norm(cond,dim=2)
+                _,idx=torch.max(norm,dim=0)
+                cond=torch.stack([cond[j,i] for i,j in enumerate(idx)]).unsqueeze(0)
+        elif fusion == "auto_weight": # 🤔
+            cond = torch.cat(cond).to(device, dtype=dtype)
+            if cond.shape[0] > 1:
+                norm=torch.norm(cond,dim=2)
+                order=torch.argsort(norm,descending=False,dim=0)
+                regular_weight=torch.linspace(fusion_weight_min,fusion_weight_max,norm.shape[0]).to(device, dtype=dtype)
+
+                _cond=[]
+                for i in range(cond.shape[1]):
+                    o=order[:,i]
+                    _cond.append(torch.einsum('ij,i->j',cond[:,i,:],regular_weight[o]))
+                cond=torch.stack(_cond,dim=0).unsqueeze(0)
+        elif fusion == "train_weight":
+            cond = torch.cat(cond).to(device, dtype=dtype)
+            if cond.shape[0] > 1:
+                if train_step > 0:
+                    with torch.inference_mode(False):
+                        cond = online_train(cond, device=cond.device, step=train_step)
+                else:
+                    cond = torch.mean(cond, dim=0, keepdim=True)
 
         sigma_start = model.get_model_object("model_sampling").percent_to_sigma(start_at)
         sigma_end = model.get_model_object("model_sampling").percent_to_sigma(end_at)
