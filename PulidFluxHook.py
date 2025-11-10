@@ -1,7 +1,6 @@
 import torch
 from einops import rearrange
 from torch import Tensor
-from comfy.ldm.flux.layers import timestep_embedding
 import comfy
 from .patch_util import PatchKeys
 
@@ -63,7 +62,7 @@ class DitDoubleBlockReplace:
             setattr(self, key, value)
 
     def __call__(self, input_args, extra_options):
-        transformer_options = extra_options["transformer_options"]
+        transformer_options = input_args.get("transformer_options", {})
         pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
         sigma = pulid_temp_attrs["timesteps"][0].detach().cpu().item()
         out = extra_options["original_block"](input_args)
@@ -89,7 +88,7 @@ class DitDoubleBlockReplace:
 class LastDitDoubleBlockReplace(DitDoubleBlockReplace):
     def __call__(self, input_args, extra_options):
         out = super().__call__(input_args, extra_options)
-        transformer_options = extra_options["transformer_options"]
+        transformer_options = input_args.get("transformer_options", {})
         pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
         pulid_temp_attrs["double_blocks_txt"] = out['txt']
         return out
@@ -107,7 +106,7 @@ class DitSingleBlockReplace:
             setattr(self, key, value)
 
     def __call__(self, input_args, extra_options):
-        transformer_options = extra_options["transformer_options"]
+        transformer_options = input_args.get("transformer_options", {})
         pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
 
         out = extra_options["original_block"](input_args)
@@ -135,128 +134,3 @@ class DitSingleBlockReplace:
         del temp_img, pulid_temp_attrs, sigma, transformer_options, real_img, img
 
         return out
-
-def pulid_forward_orig(
-    self,
-    img: Tensor,
-    img_ids: Tensor,
-    txt: Tensor,
-    txt_ids: Tensor,
-    timesteps: Tensor,
-    y: Tensor,
-    guidance: Tensor = None,
-    control = None,
-    transformer_options={},
-    attn_mask: Tensor = None,
-) -> Tensor:
-    patches_replace = transformer_options.get("patches_replace", {})
-
-    if img.ndim != 3 or txt.ndim != 3:
-        raise ValueError("Input img and txt tensors must have 3 dimensions.")
-
-    transformer_options[PatchKeys.running_net_model] = self
-    # running on sequences img
-    img = self.img_in(img)
-    vec = self.time_in(timestep_embedding(timesteps, 256).to(img.dtype))
-    if self.params.guidance_embed:
-        if guidance is not None:
-            vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
-
-    vec = vec + self.vector_in(y)
-    txt = self.txt_in(txt)
-
-    ids = torch.cat((txt_ids, img_ids), dim=1)
-    pe = self.pe_embedder(ids)
-
-    blocks_replace = patches_replace.get("dit", {})
-
-    for i, block in enumerate(self.double_blocks):
-        # 0 -> 18
-        if ("double_block", i) in blocks_replace:
-            def block_wrap(args):
-                out = {}
-                out["img"], out["txt"] = block(img=args["img"],
-                                               txt=args["txt"],
-                                               vec=args["vec"],
-                                               pe=args["pe"],
-                                               attn_mask=args.get("attn_mask"))
-                return out
-
-            out = blocks_replace[("double_block", i)]({"img": img,
-                                                       "txt": txt,
-                                                       "vec": vec,
-                                                       "pe": pe,
-                                                       "attn_mask": attn_mask
-                                                       },
-                                                      {
-                                                          "original_block": block_wrap,
-                                                          "transformer_options": transformer_options
-                                                      })
-            txt = out["txt"]
-            img = out["img"]
-        else:
-            img, txt = block(img=img,
-                             txt=txt,
-                             vec=vec,
-                             pe=pe,
-                             attn_mask=attn_mask)
-
-        if control is not None:  # Controlnet
-            control_i = control.get("input")
-            if i < len(control_i):
-                add = control_i[i]
-                if add is not None:
-                    img += add
-
-    img = torch.cat((txt, img), 1)
-
-    for i, block in enumerate(self.single_blocks):
-        # 0 -> 37
-        if ("single_block", i) in blocks_replace:
-            def block_wrap(args):
-                out = {}
-                out["img"] = block(args["img"],
-                                   vec=args["vec"],
-                                   pe=args["pe"],
-                                   attn_mask=args.get("attn_mask"))
-                return out
-
-            out = blocks_replace[("single_block", i)]({"img": img,
-                                                       "vec": vec,
-                                                       "pe": pe,
-                                                       "attn_mask": attn_mask
-                                                       },
-                                                      {
-                                                          "original_block": block_wrap,
-                                                          "transformer_options": transformer_options
-                                                      })
-            img = out["img"]
-        else:
-            img = block(img, vec=vec, pe=pe, attn_mask=attn_mask)
-
-        if control is not None:  # Controlnet
-            control_o = control.get("output")
-            if i < len(control_o):
-                add = control_o[i]
-                if add is not None:
-                    img[:, txt.shape[1]:, ...] += add
-
-    img = img[:, txt.shape[1]:, ...]
-
-    img = self.final_layer(img, vec)  # (N, T, patch_size ** 2 * out_channels)
-
-    del transformer_options[PatchKeys.running_net_model]
-
-    return img
-
-
-def pulid_enter(img, img_ids, txt, txt_ids, timesteps, y, guidance, control, attn_mask, transformer_options):
-    pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
-    pulid_temp_attrs['timesteps'] = timesteps
-    return img, img_ids, txt, txt_ids, timesteps, y, guidance, control, attn_mask
-
-
-def pulid_patch_double_blocks_after(img, txt, transformer_options):
-    pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
-    pulid_temp_attrs['double_blocks_txt'] = txt
-    return img, txt

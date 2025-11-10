@@ -1,4 +1,3 @@
-import types
 import zipfile
 
 import cv2
@@ -21,8 +20,8 @@ from comfy import model_management
 from .eva_clip.constants import OPENAI_DATASET_MEAN, OPENAI_DATASET_STD
 from .encoders_flux import IDFormer, PerceiverAttentionCA
 
-from .PulidFluxHook import pulid_forward_orig, set_model_dit_patch_replace, pulid_enter, pulid_patch_double_blocks_after
-from .patch_util import PatchKeys, add_model_patch_option, set_model_patch
+from .PulidFluxHook import set_model_dit_patch_replace
+from .patch_util import PatchKeys, add_model_patch_option
 
 
 def set_extra_config_model_path(extra_config_models_dir_key, models_dir_name:str):
@@ -423,7 +422,7 @@ class ApplyPulidFlux:
 
         if len(model.get_wrappers(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name)) == 0:
             # Just add it once when connecting in series
-            model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name, pulid_outer_sample_wrappers_with_override)
+            model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name, pulid_outer_sample_wrappers)
         if len(model.get_wrappers(comfy.patcher_extension.WrappersMP.APPLY_MODEL, wrappers_name)) == 0:
             # Just add it once when connecting in series
             model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, wrappers_name, pulid_apply_model_wrappers)
@@ -446,18 +445,10 @@ class FixPulidFluxPatch:
     CATEGORY = "pulid"
 
     def fix_pulid_patch(self, model):
+        # This node is now deprecated as the monkey patch has been removed
+        # All PuLID nodes now use the standard ComfyUI wrapper approach
+        # Keeping this for backwards compatibility, but it just returns the model unchanged
         model = model.clone()
-
-        if len(model.get_wrappers(comfy.patcher_extension.WrappersMP.APPLY_MODEL, wrappers_name)) > 0:
-            model.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, wrappers_name)
-
-        if len(model.get_wrappers(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name)) > 0:
-            model.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name)
-            model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, wrappers_name, pulid_outer_sample_wrappers)
-
-            set_model_patch(model, PatchKeys.options_key, pulid_enter, PatchKeys.dit_enter)
-            set_model_patch(model, PatchKeys.options_key, pulid_patch_double_blocks_after, PatchKeys.dit_double_blocks_after)
-
         return (model,)
 
 
@@ -621,42 +612,21 @@ def crop_image(image, bbox, margin=0):
     return crop_img
 
 
-def set_hook(diffusion_model, target_forward_orig):
-    # comfy.ldm.flux.model.Flux.old_forward_orig_for_pulid = comfy.ldm.flux.model.Flux.forward_orig
-    # comfy.ldm.flux.model.Flux.forward_orig = pulid_forward_orig
-    diffusion_model.old_forward_orig_for_pulid = diffusion_model.forward_orig
-    diffusion_model.forward_orig = types.MethodType(target_forward_orig, diffusion_model)
 
-def clean_hook(diffusion_model):
-    # if hasattr(comfy.ldm.flux.model.Flux, 'old_forward_orig_for_pulid'):
-    #     comfy.ldm.flux.model.Flux.forward_orig = comfy.ldm.flux.model.Flux.old_forward_orig_for_pulid
-    #     del comfy.ldm.flux.model.Flux.old_forward_orig_for_pulid
-    if hasattr(diffusion_model, 'old_forward_orig_for_pulid'):
-        diffusion_model.forward_orig = diffusion_model.old_forward_orig_for_pulid
-        del diffusion_model.old_forward_orig_for_pulid
-
-def pulid_outer_sample_wrappers_with_override(wrapper_executor, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None, latent_shapes=None):
+def pulid_outer_sample_wrappers(wrapper_executor, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None, latent_shapes=None):
     cfg_guider = wrapper_executor.class_obj
     PULID_model_patch = add_model_patch_option(cfg_guider, PatchKeys.pulid_patch_key_attrs)
-    PULID_model_patch['latent_image_shape'] = latent_image.shape
 
-    diffusion_model = cfg_guider.model_patcher.model.diffusion_model
-    set_hook(diffusion_model, pulid_forward_orig)
-    try :
-        out = wrapper_executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed)
-    finally:
-        del PULID_model_patch['latent_image_shape']
-        clean_hook(diffusion_model)
-        del diffusion_model, cfg_guider
+    # For mask preparation, we need the shape of the latent
+    # If latent_shapes is provided (nested tensors), use the first shape for backward compatibility
+    # In practice, PuLID is typically used with single images or same-size batches
+    if latent_shapes is not None and len(latent_shapes) > 0:
+        PULID_model_patch['latent_image_shape'] = latent_shapes[0]
+    else:
+        PULID_model_patch['latent_image_shape'] = latent_image.shape
 
-    return out
-
-def pulid_outer_sample_wrappers(wrapper_executor, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
-    cfg_guider = wrapper_executor.class_obj
-    PULID_model_patch = add_model_patch_option(cfg_guider, PatchKeys.pulid_patch_key_attrs)
-    PULID_model_patch['latent_image_shape'] = latent_image.shape
     try:
-        out = wrapper_executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed)
+        out = wrapper_executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes)
     finally:
         del PULID_model_patch['latent_image_shape']
 
