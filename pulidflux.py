@@ -431,27 +431,6 @@ class ApplyPulidFlux:
         return (model,)
 
 
-class FixPulidFluxPatch:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "model": ("MODEL",),
-            },
-        }
-
-    RETURN_TYPES = ("MODEL",)
-    FUNCTION = "fix_pulid_patch"
-    CATEGORY = "pulid"
-
-    def fix_pulid_patch(self, model):
-        # This node is now deprecated as the monkey patch has been removed
-        # All PuLID nodes now use the standard ComfyUI wrapper approach
-        # Keeping this for backwards compatibility, but it just returns the model unchanged
-        model = model.clone()
-        return (model,)
-
-
 class PulidFluxOptions:
     @classmethod
     def INPUT_TYPES(s):
@@ -651,7 +630,6 @@ NODE_CLASS_MAPPINGS = {
     "PulidFluxInsightFaceLoader": PulidFluxInsightFaceLoader,
     "PulidFluxEvaClipLoader": PulidFluxEvaClipLoader,
     "ApplyPulidFlux": ApplyPulidFlux,
-    "FixPulidFluxPatch": FixPulidFluxPatch,
     "PulidFluxOptions": PulidFluxOptions,
     "PulidFluxFaceDetector": PulidFluxFaceDetector,
 }
@@ -661,7 +639,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "PulidFluxInsightFaceLoader": "Load InsightFace (PuLID Flux)",
     "PulidFluxEvaClipLoader": "Load Eva Clip (PuLID Flux)",
     "ApplyPulidFlux": "Apply PuLID Flux",
-    "FixPulidFluxPatch": "Fix PuLID Flux Patch",
     "PulidFluxOptions": "Pulid Flux Options",
     "PulidFluxFaceDetector": "Pulid Flux Face Detector",
 }
