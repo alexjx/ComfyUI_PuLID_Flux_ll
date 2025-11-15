@@ -228,6 +228,7 @@ class ApplyPulidFlux:
                 "fusion_weight_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1 }),
                 "fusion_weight_min": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1 }),
                 "train_step": ("INT", {"default": 1000, "min": 0, "max": 20000, "step": 1 }),
+                "unload": ("BOOLEAN", {"default": False, "tooltip": "Keep CA layers on CPU and load on-demand during sampling. Saves ~780 MB VRAM but adds overhead per step."}),
 
             },
             "optional": {
@@ -242,7 +243,7 @@ class ApplyPulidFlux:
     FUNCTION = "apply_pulid_flux"
     CATEGORY = "pulid"
 
-    def apply_pulid_flux(self, model, pulid_flux, eva_clip, face_analysis, image, weight, start_at, end_at, fusion='mean', fusion_weight_max=1.0, fusion_weight_min=0.0, train_step=1000, attn_mask=None, unique_id=None):
+    def apply_pulid_flux(self, model, pulid_flux, eva_clip, face_analysis, image, weight, start_at, end_at, fusion='mean', fusion_weight_max=1.0, fusion_weight_min=0.0, train_step=1000, unload=False, attn_mask=None, unique_id=None):
         model = model.clone()
 
         device = comfy.model_management.get_torch_device()
@@ -257,9 +258,18 @@ class ApplyPulidFlux:
             dtype = model.model.manual_cast_dtype
 
         eva_clip.to(device, dtype=dtype)
+
+        # Set the correct dtype for the model
         pulid_flux.model.to(dtype=dtype)
-        model_management.load_models_gpu([pulid_flux], force_full_load=True)
-        # model_management.load_model_gpu(pulid_flux)
+
+        # If unload=True, keep model on CPU (don't load to GPU yet)
+        # Otherwise, load entire model to GPU for maximum performance
+        if not unload:
+            # Standard behavior: load entire model to GPU
+            model_management.load_models_gpu([pulid_flux], force_full_load=True)
+            # model_management.load_model_gpu(pulid_flux)
+        else:
+            logging.info("PuLID: Keeping model on CPU initially (unload=True)")
 
         if attn_mask is not None:
             if attn_mask.dim() > 3:
@@ -281,6 +291,20 @@ class ApplyPulidFlux:
 
         bg_label = [0, 16, 18, 7, 8, 9, 14, 15]
         cond = []
+
+        # Ensure encoder is on GPU for embedding computation
+        if unload:
+            # When unload=True: Move encoder to GPU temporarily (CA layers stay on CPU)
+            pulid_flux.model.pulid_encoder = pulid_flux.model.pulid_encoder.to(device=device, dtype=dtype)
+            encoder_device = next(pulid_flux.model.pulid_encoder.parameters()).device
+            logging.info(f"PuLID: Temporarily moved encoder to {encoder_device} for embedding computation")
+        else:
+            # When unload=False: Ensure encoder is on GPU (should already be from load_models_gpu)
+            # But explicitly move it to be safe
+            encoder_current_device = next(pulid_flux.model.pulid_encoder.parameters()).device
+            if encoder_current_device.type != device.type:
+                pulid_flux.model.pulid_encoder = pulid_flux.model.pulid_encoder.to(device=device, dtype=dtype)
+                logging.info(f"PuLID: Moved encoder from {encoder_current_device} to {device}")
 
         # Analyse multiple images at multiple sizes and combine largest area embeddings
         for i in range(image.shape[0]):
@@ -343,6 +367,14 @@ class ApplyPulidFlux:
             cond.append(pulid_flux.model.get_embeds(id_cond, id_vit_hidden))
 
         eva_clip.to(torch.device('cpu'))
+
+        # Offload encoder to CPU after embedding computation when unload=True
+        # The encoder is only needed during ApplyPulidFlux, not during sampling
+        # When unload=False, leave encoder on GPU to avoid device mismatch issues
+        if unload:
+            pulid_flux.model.pulid_encoder = pulid_flux.model.pulid_encoder.to(torch.device('cpu'))
+            logging.info("PuLID: Offloaded encoder back to CPU after embedding computation")
+
         if not cond:
             # No faces detected, return the original model
             logging.warning("PuLID warning: No faces detected in any of the given images, returning unmodified model.")
@@ -396,13 +428,24 @@ class ApplyPulidFlux:
         sigma_start = model.get_model_object("model_sampling").percent_to_sigma(start_at)
         sigma_end = model.get_model_object("model_sampling").percent_to_sigma(end_at)
 
+        # Ensure CA layers are on CPU if on-demand loading is enabled
+        # (They should already be on CPU from initial loading, but this ensures it)
+        # This saves ~780 MB VRAM during sampling but adds transfer overhead per step
+        if unload:
+            logging.info("PuLID: CA layers will be loaded on-demand during sampling (saves ~780 MB VRAM)")
+            # Ensure all CA layers are on CPU (should already be there from initial load)
+            for ca_layer in pulid_flux.model.pulid_ca:
+                if next(ca_layer.parameters()).device.type != 'cpu':
+                    ca_layer.to(torch.device('cpu'))
+
         patch_kwargs = {
             "pulid_model": pulid_flux,
             "weight": weight,
             "embedding": cond,
             "sigma_start": sigma_start,
             "sigma_end": sigma_end,
-            "mask": attn_mask
+            "mask": attn_mask,
+            "unload": unload
         }
 
         ca_idx = 0

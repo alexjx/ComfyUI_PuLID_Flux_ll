@@ -28,8 +28,29 @@ def set_model_dit_patch_replace(model, patch_kwargs, key):
     else:
         to["patches_replace"]["dit"][key].add(pulid_patch, **patch_kwargs)
 
-def pulid_patch(img, pulid_model=None, ca_idx=None, weight=1.0, embedding=None, mask=None, transformer_options={}):
-    pulid_img = weight * pulid_model.model.pulid_ca[ca_idx].to(img.device)(embedding, img)
+def pulid_patch(img, pulid_model=None, ca_idx=None, weight=1.0, embedding=None, mask=None, transformer_options={}, unload=False):
+    ca_layer = pulid_model.model.pulid_ca[ca_idx]
+
+    # On-demand loading: move CA layer to GPU only when needed
+    if unload:
+        original_device = next(ca_layer.parameters()).device
+        if original_device != img.device:
+            ca_layer = ca_layer.to(img.device)
+            pulid_model.model.pulid_ca[ca_idx] = ca_layer
+    else:
+        # Standard behavior: ensure it's on the right device
+        if next(ca_layer.parameters()).device != img.device:
+            ca_layer = ca_layer.to(img.device)
+            pulid_model.model.pulid_ca[ca_idx] = ca_layer
+
+    # Execute the CA layer
+    pulid_img = weight * ca_layer(embedding, img)
+
+    # Offload back to CPU immediately after use to free VRAM
+    if unload and img.device.type == 'cuda':
+        ca_layer = ca_layer.to('cpu')
+        pulid_model.model.pulid_ca[ca_idx] = ca_layer
+
     if mask is not None:
         pulid_temp_attrs = transformer_options.get(PatchKeys.pulid_patch_key_attrs, {})
         latent_image_shape = pulid_temp_attrs.get("latent_image_shape", None)
@@ -76,7 +97,8 @@ class DitDoubleBlockReplace:
                                      weight=self.kwargs[i]['weight'],
                                      embedding=self.kwargs[i]['embedding'],
                                      mask = self.kwargs[i]['mask'],
-                                     transformer_options=transformer_options
+                                     transformer_options=transformer_options,
+                                     unload=self.kwargs[i].get('unload', False)
                                      )
         out['img'] = img
 
@@ -125,6 +147,7 @@ class DitSingleBlockReplace:
                                                embedding=self.kwargs[i]['embedding'],
                                                mask=self.kwargs[i]['mask'],
                                                transformer_options = transformer_options,
+                                               unload=self.kwargs[i].get('unload', False)
                                                )
 
         img = torch.cat((txt, real_img), 1)
